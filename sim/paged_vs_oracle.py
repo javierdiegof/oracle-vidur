@@ -19,6 +19,11 @@ class TTFTTrackerMixin:
     def _init_tracker(self) -> None:
         self.turn_ttft_samples: list[float] = []
         self.turn_ttft_breakdown: list[tuple[float, float, float, float]] = []
+        # Per-turn attribution for the tool-length vs TTFT study:
+        # (runtime_id, tool_call_len_s, ttft_total, wait, stall, prefill).
+        # tool_call_len_s is the scheduled duration of the call that just
+        # returned -- the slack the oracle saw for this return.
+        self.turn_ttft_rows: list[tuple[str, float, float, float, float, float]] = []
         self.reload_hbm_waits: list[float] = []
         self.total_tool_returns: int = 0
         self.total_prefill_tokens: int = 0
@@ -73,6 +78,7 @@ class TTFTTrackerMixin:
         if lv.state != St.DONE:
             self.total_tool_returns += 1
             lv._last_tool_done_at = self.now
+            lv._last_tool_len = getattr(lv, "_cur_tool_len", 0.0)
             lv._turn_ttft_parts = {"WAITING": 0.0, "STALL": 0.0, "PREFILL": 0.0}
 
     def _on_step_track(self) -> None:
@@ -82,6 +88,10 @@ class TTFTTrackerMixin:
                 self.turn_ttft_samples.append(tot)
                 p = getattr(lv, "_turn_ttft_parts", None) or {"WAITING": 0.0, "STALL": 0.0, "PREFILL": 0.0}
                 self.turn_ttft_breakdown.append((tot, p["WAITING"], p["STALL"], p["PREFILL"]))
+                self.turn_ttft_rows.append((
+                    lv.runtime_id, getattr(lv, "_last_tool_len", 0.0),
+                    tot, p["WAITING"], p["STALL"], p["PREFILL"],
+                ))
                 lv._last_tool_done_at = None
                 lv._turn_ttft_parts = None
 

@@ -1045,6 +1045,10 @@ class Sim:
         # external tool wait, then the next iteration.
         lv.state = St.TOOL
         lv.parked_at = self.now          # TTL clock starts when the KV goes idle
+        # Scheduled length of THIS tool call (survives eviction, which resets
+        # parked_at). Used by TTFT trackers to attribute inter-turn TTFT to the
+        # tool-call duration the oracle saw as slack. See TTFTTrackerMixin.
+        lv._cur_tool_len = it.tool_time if it else 0.0
         self._vllm_release(lv)
         if self.policy == "continuum":
             lv.ttl_version += 1

@@ -1,0 +1,31 @@
+{
+  "n_sessions": 143,
+  "realized_long_frac": 0.3007,
+  "by_family": {
+    "exgentic_swebench": 79,
+    "exgentic_browsecompplus": 64
+  },
+  "params": {
+    "families": [
+      "exgentic_swebench",
+      "exgentic_browsecompplus"
+    ],
+    "long_frac": 0.3,
+    "long_min_s": 600.0,
+    "long_max_s": 1800.0,
+    "seed": 0,
+    "pool_size": null
+  },
+  "tool_sum_s": {
+    "median": 370.9,
+    "max": 2184.5
+  },
+  "tool_max_s": {
+    "median": 37.4,
+    "max": 1759.9
+  },
+  "n_iters": {
+    "median": 34,
+    "max": 104
+  }
+}
