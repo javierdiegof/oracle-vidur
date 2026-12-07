@@ -198,7 +198,7 @@ ADM = [
     ("Small + Age (30s)",      "small_age30", "#0d9488"),
     ("Smallest + LRU",         "smallest",    "#FF5F05"),
 ]
-fig, axs = plt.subplots(1, 3, figsize=(5.10, 1.52), sharey=True)
+fig, axs = plt.subplots(1, 3, figsize=(5.10, 1.40), sharey=True)
 y = np.arange(len(ADM))
 for ax, k, title, xlim in [
     (axs[0], "ttft_p99",   "p99 TTFT (s)", 340),

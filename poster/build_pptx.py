@@ -268,6 +268,7 @@ def prepare_media():
         "fig2_poster": ("poster/assets/fig2_poster.svg", 3400),
         "fig3_poster": ("poster/assets/fig3_poster.svg", 3400),
         "fig4_poster": ("poster/assets/fig4_poster.svg", 3400),
+        "qr_repo": ("poster/assets/qr_repo.svg", 600),
     }
     svg_map = {}
     for name, (src, width_px) in svg_targets.items():

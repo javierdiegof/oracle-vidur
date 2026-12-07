@@ -570,7 +570,7 @@ HTML = f"""<!DOCTYPE html>
 
   /* ================= ROW 3: BOX 4 (KEY RESULTS + METHODOLOGY) ================= */
   .row3 {{
-    height: 16.09in;
+    height: 15.80in;
   }}
   .spec-grid {{
     display: grid;
@@ -686,7 +686,7 @@ HTML = f"""<!DOCTYPE html>
   .charts-2x2 {{
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 0.20in 0.24in;
+    gap: 0.16in 0.24in;
     flex: 1 1 auto;
   }}
   .chart-card {{
@@ -753,14 +753,14 @@ HTML = f"""<!DOCTYPE html>
   .fair-table tr.starve-row td {{ background: #FFF7ED; }}
 
   .final-takeaway {{
-    margin-top: 0.16in;
+    margin-top: 0.12in;
     background: #EEF3FA;
     border: 1.5pt solid #93C5FD;
     border-left: 7pt solid #13294B;
     border-radius: 0.08in;
-    padding: 0.14in 0.20in;
+    padding: 0.13in 0.20in;
     font-size: 17.5pt;
-    line-height: 1.30;
+    line-height: 1.28;
     color: #13294B;
   }}
   .final-takeaway .ft-tag {{
@@ -776,16 +776,45 @@ HTML = f"""<!DOCTYPE html>
     margin: 0 0.72in;
   }}
   .footer {{
-    height: 0.68in;
-    padding: 0.04in 0.72in 0.10in 0.72in;
+    height: 0.97in;
+    padding: 0.06in 0.72in 0.10in 0.72in;
     display: flex;
     align-items: center;
-    justify-content: flex-start;
+    justify-content: space-between;
   }}
   .footer-left {{
     font-size: 17pt;
     font-weight: 700;
     color: #13294B;
+  }}
+  .footer-right {{
+    display: flex;
+    align-items: center;
+    gap: 0.16in;
+  }}
+  .qr-txt {{
+    text-align: right;
+    font-size: 14pt;
+    line-height: 1.28;
+    color: #13294B;
+  }}
+  .qr-txt span {{
+    display: block;
+    font-size: 12.2pt;
+    color: #64748B;
+  }}
+  .qr-frame {{
+    width: 0.84in;
+    height: 0.84in;
+    padding: 0.035in;
+    background: #FFFFFF;
+    border: 1.4pt solid #13294B;
+    border-radius: 0.07in;
+  }}
+  .qr-frame svg {{
+    width: 100%;
+    height: 100%;
+    display: block;
   }}
 </style>
 </head>
@@ -1046,6 +1075,13 @@ HTML = f"""<!DOCTYPE html>
   <div class="footer-rule"></div>
   <footer class="footer">
     <div class="footer-left">CS 598 HSA &nbsp;|&nbsp; Hardware and Software for AI &nbsp;|&nbsp; Final Project Showcase</div>
+    <div class="footer-right">
+      <div class="qr-txt">
+        <b>Simulator, Scripts &amp; Paper</b>
+        <span>github.com/javierdiegof/oracle-vidur</span>
+      </div>
+      <div class="qr-frame">{QR_SVG}</div>
+    </div>
   </footer>
 
 </div>
