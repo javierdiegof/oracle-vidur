@@ -76,7 +76,7 @@
     <rect x="814" y="294" width="222" height="102" rx="8" fill="#fef2f2" stroke="#dc2626" stroke-width="2.2"/>
     <text x="925" y="328" text-anchor="middle" font-size="18.5" font-weight="bold" fill="#991b1b">No-CPU Baseline</text>
     <text x="925" y="355" text-anchor="middle" font-size="15.5" font-family="monospace" font-weight="bold" fill="#b91c1c">Drop &amp; Recompute</text>
-    <text x="925" y="381" text-anchor="middle" font-size="14" font-weight="bold" fill="#dc2626">42× worse p99 TTFT</text>
+    <text x="925" y="381" text-anchor="middle" font-size="14" font-weight="bold" fill="#dc2626">44× worse p99 TTFT</text>
   </g>
 
   <!-- ================= ARROWS & STEP NUMBERS ================= -->

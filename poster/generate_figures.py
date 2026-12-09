@@ -39,7 +39,7 @@ raw_ss = json.load(open("results/steady_state_n200_cache.json"))
 OUT_SS = {pk: {float(l): v for l, v in by_l.items()} for pk, by_l in raw_ss.items()}
 ADM_DATA = json.load(open("results/admission_n200_cache.json"))
 
-LAMBDAS = [0.010, 0.015, 0.018, 0.022, 0.030]
+LAMBDAS = [0.008, 0.010, 0.012, 0.014, 0.015, 0.018, 0.020]
 
 
 def save_svg(fig, name):
@@ -64,46 +64,78 @@ fig, axs = plt.subplots(1, 2, figsize=(5.05, 2.38))
 x = np.arange(len(LAMBDAS))
 w = 0.155
 for ax, (k, title) in zip(
-    axs, [("ttft_p99", "p99 Inter-Turn TTFT (s)"), ("mean_e2e_s", "Mean E2E Latency (s)")]
+    axs, [("ttft_p99", "p99 Inter-Turn TTFT (s, log)"), ("mean_e2e_s", "Mean E2E Latency (s)")]
 ):
     top = 0.0
+    is_log = (k == "ttft_p99")
     for j, (p, lab, c) in enumerate(POL_F1):
         vals = [OUT_SS[p][l][k] for l in LAMBDAS]
         top = max(top, max(vals))
         ax.bar(x + (j - 2.0) * w, vals, w * 0.92, color=c, label=lab if ax is axs[0] else None, zorder=3)
         if p == "drop":
             for i, (xi, vi) in enumerate(zip(x + (j - 2.0) * w, vals)):
-                if k == "mean_e2e_s" and i == 0:
-                    continue
-                if vi > 10:
-                    ax.text(xi + 0.02, vi + top * 0.018, f"{vi:,.0f}", ha="center", va="bottom", fontsize=7.2, fontweight="bold", color="#c2410c")
+                if is_log:
+                    if i == 0:
+                        continue
+                    lbl_v = f"{vi:,.0f}" if vi >= 10 else f"{vi:.1f}"
+                    ax.text(xi, vi * 1.15, lbl_v, ha="center", va="bottom", fontsize=6.4, fontweight="bold", color="#c2410c")
+                else:
+                    if i < 2:
+                        continue
+                    x_lbl = xi - (0.06 if i == 2 else 0.0)
+                    y_lbl = vi + top * (0.045 if i == 2 else 0.016)
+                    ax.text(x_lbl, y_lbl, f"{vi:,.0f}", ha="center", va="bottom", fontsize=6.4, fontweight="bold", color="#c2410c")
     for i, l in enumerate(LAMBDAS):
         vv = [OUT_SS[p][l][k] for p, *_ in POL_F1[1:]]
         lbl = f"{st.mean(vv):.1f}" if max(vv) < 10 else f"{st.mean(vv):,.0f}"
-        if k == "mean_e2e_s" and i == 0:
+        if not is_log and i == 0:
             continue
-        ax.text(x[i] + 0.65 * w, max(vv) + top * 0.018, lbl, ha="center", va="bottom", fontsize=7.2, color="#13294B")
-    if k == "mean_e2e_s":
-        ax.text(x[0], OUT_SS["drop"][0.010][k] + top * 0.018, f"{OUT_SS['drop'][0.010][k]:,.0f}", ha="center", va="bottom", fontsize=7.2, color="#13294B")
-    # Highlight 42x / 7.2x at lam = 0.015 (index 1)
+        if is_log:
+            x_blue = x[i] if i == 0 else x[i] + 0.60 * w
+            y_blue = max(vv) * 1.15
+        else:
+            x_blue = x[i] + (1.05 * w if i == 2 else 0.65 * w)
+            y_blue = max(vv) + top * 0.016
+        ax.text(x_blue, y_blue, lbl, ha="center", va="bottom", fontsize=6.4, color="#13294B")
+    if not is_log:
+        ax.text(x[0], OUT_SS["drop"][LAMBDAS[0]][k] + top * 0.016, f"{OUT_SS['drop'][LAMBDAS[0]][k]:,.0f}", ha="center", va="bottom", fontsize=6.4, color="#13294B")
+    # Highlight 44x / 7.9x at lam = 0.015 without crossing the lam = 0.014 bar label
+    idx15 = LAMBDAS.index(0.015)
     drop_v = OUT_SS["drop"][0.015][k]
-    lru_v = OUT_SS["lru"][0.015][k]
-    mult = "42×" if k == "ttft_p99" else "7.2×"
-    ax.annotate(
-        f"{mult} worse\n(λ=0.015)",
-        xy=(1 - 2.0 * w - 0.06, drop_v * 0.72),
-        xytext=(0.15, top * 0.82),
-        fontsize=7.2,
-        fontweight="bold",
-        color="#c2410c",
-        ha="center",
-        arrowprops=dict(arrowstyle="->", color="#FF5F05", lw=0.9, shrinkA=0, shrinkB=2),
-        zorder=5,
-    )
-    ax.set_ylim(0, top * 1.18)
+    mult = "44×" if is_log else "7.9×"
+    if is_log:
+        ax.annotate(
+            f"{mult} worse\n(λ=0.015)",
+            xy=(idx15 - 2.0 * w - 0.07, 255),
+            xytext=(0.95, 620),
+            fontsize=7.0,
+            fontweight="bold",
+            color="#c2410c",
+            ha="center",
+            arrowprops=dict(arrowstyle="->", color="#FF5F05", lw=0.95, shrinkA=0, shrinkB=2, connectionstyle="arc3,rad=-0.24"),
+            zorder=5,
+        )
+        ax.set_yscale("log")
+        ax.set_ylim(0.15, 2400)
+        ax.set_yticks([0.3, 1, 3, 10, 30, 100, 300])
+        ax.set_yticklabels(["0.3", "1", "3", "10", "30", "100", "300"])
+        ax.minorticks_off()
+    else:
+        ax.annotate(
+            f"{mult} worse\n(λ=0.015)",
+            xy=(idx15 - 2.0 * w - 0.07, drop_v * 0.90),
+            xytext=(1.15, top * 0.88),
+            fontsize=7.1,
+            fontweight="bold",
+            color="#c2410c",
+            ha="center",
+            arrowprops=dict(arrowstyle="->", color="#FF5F05", lw=0.95, shrinkA=0, shrinkB=2, connectionstyle="arc3,rad=-0.20"),
+            zorder=5,
+        )
+        ax.set_ylim(0, top * 1.22)
     ax.set_title(title, pad=4)
     ax.set_xticks(x)
-    ax.set_xticklabels([f"{l:.3f}" for l in LAMBDAS])
+    ax.set_xticklabels([f"{l:.3f}"[1:] for l in LAMBDAS], fontsize=7.0)
     ax.set_xlabel("Arrival rate λ (conv/s)")
     ax.grid(axis="y", alpha=0.25, zorder=0)
     ax.set_axisbelow(True)
@@ -143,12 +175,12 @@ for pkey in POL_9:
 mean_ys = np.mean(all_ys, axis=0)
 ax2.plot(LAMBDAS, mean_ys, "o-", color="#13294B", lw=1.5, markersize=3.8, zorder=5, label="All 9 eviction configs")
 ax2.axvline(0.0165, color="#FF5F05", ls="--", lw=1.1)
-ax2.text(0.0174, 10, "λ* ≈ 0.017\n(saturation)", fontsize=7.4, fontweight="bold", color="#c2410c")
+ax2.text(0.0169, 2.5, "λ* ≈ 0.017\n(saturation)", fontsize=7.2, fontweight="bold", color="#c2410c", va="bottom")
 ax2.set_title("(b) 9-Policy Latency Invariance", pad=4)
 ax2.set_xlabel("Arrival rate λ (conv/s)")
 ax2.set_ylabel("p99 TTFT (s)")
-ax2.set_xticks([0.010, 0.018, 0.030])
-ax2.set_xticklabels(["0.010", "0.018", "0.030"])
+ax2.set_xticks([0.008, 0.012, 0.016, 0.020])
+ax2.set_xticklabels(["0.008", "0.012", "0.016", "0.020"])
 ax2.legend(fontsize=7.4, frameon=False, loc="upper left")
 ax2.grid(axis="y", alpha=0.25)
 fig.tight_layout()
@@ -174,13 +206,13 @@ for k, lab, c in TIME_PARTS:
     bot_abs += vals
 for xi, tot, l in zip(x, totals, LAMBDAS):
     stl = OUT_SS["lru"][l]["state_seconds"]["STALL"] / OUT_SS["lru"][l]["total_requests"]
-    ax.text(xi, tot + max(totals) * 0.025, f"stall: {100*stl/tot:.2f}% ({stl:.1f}s)", ha="center", va="bottom", fontsize=7.3, fontweight="bold", color="#b91c1c")
+    ax.text(xi, tot + max(totals) * 0.025, f"stall:\n{100*stl/tot:.2f}%", ha="center", va="bottom", fontsize=7.0, fontweight="bold", color="#b91c1c")
 ax.set_xlim(-0.55, len(LAMBDAS) - 0.45)
 ax.set_xticks(x)
-ax.set_xticklabels([f"{l:.3f}" for l in LAMBDAS])
+ax.set_xticklabels([f"{l:.3f}" for l in LAMBDAS], fontsize=7.4)
 ax.set_xlabel("Arrival rate λ (conversations/s)")
 ax.set_ylabel("Mean time / conv (s)")
-ax.set_ylim(0, max(totals) * 1.22)
+ax.set_ylim(0, max(totals) * 1.24)
 ax.legend(loc="upper left", frameon=False, fontsize=7.8, ncol=1)
 ax.grid(axis="y", alpha=0.25, zorder=0)
 ax.set_axisbelow(True)
@@ -226,7 +258,7 @@ save_svg(fig, "fig4_poster")
 
 # Print exact verification numbers
 print("\n--- Verified Numbers Summary ---")
-for lam in [0.015, 0.030]:
+for lam in [0.012, 0.015, 0.020]:
     print(f"SS lam={lam}: drop p99={OUT_SS['drop'][lam]['ttft_p99']:.1f} e2e={OUT_SS['drop'][lam]['mean_e2e_s']:.1f} | "
           f"lru p99={OUT_SS['lru'][lam]['ttft_p99']:.1f} e2e={OUT_SS['lru'][lam]['mean_e2e_s']:.1f} | "
           f"anti evict_gb={OUT_SS['anti'][lam]['total_evicted_gb']:.0f} bel evict_gb={OUT_SS['bel'][lam]['total_evicted_gb']:.0f}")

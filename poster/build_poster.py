@@ -113,7 +113,7 @@ ARCH_SVG = """
     <rect x="814" y="294" width="222" height="102" rx="8" fill="#fef2f2" stroke="#dc2626" stroke-width="2.2"/>
     <text x="925" y="328" text-anchor="middle" font-size="18.5" font-weight="bold" fill="#991b1b">No-CPU Baseline</text>
     <text x="925" y="355" text-anchor="middle" font-size="15.5" font-family="monospace" font-weight="bold" fill="#b91c1c">Drop &amp; Recompute</text>
-    <text x="925" y="381" text-anchor="middle" font-size="14" font-weight="bold" fill="#dc2626">42× worse p99 TTFT</text>
+    <text x="925" y="381" text-anchor="middle" font-size="14" font-weight="bold" fill="#dc2626">44× worse p99 TTFT</text>
   </g>
 
   <!-- ================= ARROWS & STEP NUMBERS ================= -->
@@ -892,7 +892,7 @@ HTML = f"""<!DOCTYPE html>
             </div>
           </div>
           <div class="callout-bar callout-navy">
-            <b>Novelty claim:</b> Controlled causal isolation showing KV eviction latency converges (&plusmn;0.7 s stall) despite a 2&times; PCIe traffic gap—making completion-aware admission scheduling (best under <b>SRT oracle</b>) the primary lever.
+            <b>Novelty claim:</b> Controlled causal isolation showing KV eviction latency converges (&lt;0.6 s stall delta) despite a 2&times; PCIe traffic gap—making completion-aware admission scheduling (best under <b>SRT oracle</b>) the primary lever.
           </div>
         </div>
       </section>
@@ -906,7 +906,7 @@ HTML = f"""<!DOCTYPE html>
       </div>
       <div class="card-body">
         <div class="insight-banner">
-          <b>Key insight:</b> Eviction policies alter steady-state PCIe offload volume by up to <b>2&times; (2.6 vs. 5.3 TB)</b>, yet on an uncontended 46 GiB/s PCIe Gen5 link traffic stays <b>&lt;8% utilized</b> (<b>&lt;0.4% E2E stall</b>)—making <b>admission order</b> the decisive lever.
+          <b>Key insight:</b> Eviction policies alter steady-state PCIe offload volume by up to <b>2&times; (2.5 vs. 5.0 TB)</b>, yet on an uncontended 46 GiB/s PCIe Gen5 link traffic stays <b>&lt;8% utilized</b> (<b>&lt;0.4% E2E stall</b>)—making <b>admission order</b> the decisive lever.
         </div>
 
         <div class="sec3-grid">
@@ -925,15 +925,15 @@ HTML = f"""<!DOCTYPE html>
               <div class="steps-list">
                 <div class="step-item">
                   <div class="step-badge">1</div>
-                  <div class="step-text"><b>Extend Vidur H100 simulator</b> with multi-turn agent states (<i>WAITING</i>, <i>DECODE</i>, <i>TOOL</i>, <i>STALL</i>), 16-tok blocks, and 46 GiB/s PCIe Gen5.</div>
+                  <div class="step-text"><b>Extend Vidur H100 simulator</b> with multi-turn agent states (<i>WAITING</i>, <i>DECODE</i>, <i>TOOL</i>, <i>STALL</i>), 50 ms epochs, 16-tok blocks, and 46 GiB/s PCIe Gen5.</div>
                 </div>
                 <div class="step-item">
                   <div class="step-badge">2</div>
-                  <div class="step-text"><b>Sweep 10 KV-cache policies</b> (Drop &amp; Recompute, 6 block-level, 2 full-conv, Free Transfers) across steady (&lambda;=0.015) and overloaded (&lambda;=0.030) rates.</div>
+                  <div class="step-text"><b>Sweep 10 KV-cache policies</b> (Drop &amp; Recompute, 6 block-level, 2 full-conv, Free Transfers) across steady (&lambda;=0.008–0.015) and overloaded (0.018–0.030) rates.</div>
                 </div>
                 <div class="step-item">
                   <div class="step-badge">3</div>
-                  <div class="step-text"><b>Decompose runtime &amp; PCIe load</b> to explain why Belady (51% fewer offloaded TB) still matches Anti-oracle and Free Transfers in latency.</div>
+                  <div class="step-text"><b>Decompose runtime &amp; PCIe load</b> to explain why Belady (50% fewer offloaded TB) still matches Anti-oracle and Free Transfers in latency.</div>
                 </div>
                 <div class="step-item">
                   <div class="step-badge">4</div>
@@ -964,8 +964,8 @@ HTML = f"""<!DOCTYPE html>
             <div>
               <div class="subhead navy" style="margin-bottom:0.10in;">Methodology</div>
               <ul class="meth-list">
-                <li><b>Hardware &amp; KV Model:</b> H100 Vidur step times; 32-layer LLaMA KV (128 KiB/tok, 2 MiB/blk); <b>48 GiB HBM</b>; <b>46 GiB/s PCIe Gen5</b>; ample DRAM.</li>
-                <li><b>Agent Traces:</b> <i>SWE-bench</i>, <i>N</i>=200 continual Poisson streams (&lambda;=0.010–0.030/s); median 34K ctx, 43.6 turns, 322 s tool wait.</li>
+                <li><b>Hardware &amp; KV Model:</b> H100 Vidur step times (50 ms epoch); 32-layer LLaMA KV (128 KiB/tok, 2 MiB/blk); <b>48 GiB HBM</b>; <b>46 GiB/s PCIe Gen5</b>; ample DRAM.</li>
+                <li><b>Agent Traces:</b> <i>SWE-bench</i>, <i>N</i>=200 continual Poisson streams (&lambda;=0.008–0.020/s steady sweep; 0.030/s adm.); median 34K ctx, 43.6 turns, 322 s tool wait.</li>
                 <li><b>Metrics:</b> Inter-turn TTFT (<b>p50</b>, tail <b>p99</b>), <b>mean E2E</b>, and PCIe volume (TB). Confirmed at <b>64 GiB HBM</b> (&plusmn;5% p99 TOST).</li>
               </ul>
 
@@ -973,7 +973,7 @@ HTML = f"""<!DOCTYPE html>
                 <div class="spec-cell"><div class="sk">GPU KV Pool</div><div class="sv">48 GiB (24,576 blks)</div></div>
                 <div class="spec-cell"><div class="sk">PCIe Gen5 Link</div><div class="sv">46 GiB/s Bidir.</div></div>
                 <div class="spec-cell"><div class="sk">Stream Size</div><div class="sv">N = 200 Convs</div></div>
-                <div class="spec-cell"><div class="sk">Arrival Sweep</div><div class="sv">&lambda; = 0.010–0.030/s</div></div>
+                <div class="spec-cell"><div class="sk">Arrival Sweep</div><div class="sv">0.008–0.020 (0.030)</div></div>
               </div>
 
               <div class="policy-mini-box">
@@ -1010,7 +1010,7 @@ HTML = f"""<!DOCTYPE html>
               <div class="chart-card">
                 <div class="chart-hdr">
                   <div class="chart-title">Finding 1: CPU Offloading vs. Recomputation</div>
-                  <div class="chart-badge orange">42&times; p99 Gain</div>
+                  <div class="chart-badge orange">44&times; p99 Gain</div>
                 </div>
                 <div class="chart-svg-wrap">{FIG1_SVG}</div>
               </div>
@@ -1019,7 +1019,7 @@ HTML = f"""<!DOCTYPE html>
               <div class="chart-card">
                 <div class="chart-hdr">
                   <div class="chart-title">Finding 2a: Steady-State Latency Invariance</div>
-                  <div class="chart-badge">5.5–6.2 s Across All 9</div>
+                  <div class="chart-badge">5.4–6.2 s Across All 9</div>
                 </div>
                 <div class="chart-svg-wrap">{FIG2_SVG}</div>
               </div>
@@ -1028,7 +1028,7 @@ HTML = f"""<!DOCTYPE html>
               <div class="chart-card">
                 <div class="chart-hdr">
                   <div class="chart-title">Finding 2b: Why Eviction Barely Affects Latency</div>
-                  <div class="chart-badge teal">STALL &le; 0.34% E2E</div>
+                  <div class="chart-badge teal">STALL &le; 0.32% E2E</div>
                 </div>
                 <div class="chart-svg-wrap">{FIG3_SVG}</div>
               </div>
@@ -1050,18 +1050,18 @@ HTML = f"""<!DOCTYPE html>
                     </tr>
                   </thead>
                   <tbody>
-                    <tr><td>Index order</td><td>Earliest conv ID</td><td>Late arrivals</td><td>Low p50 (2.4 s); unfair to late sessions</td></tr>
-                    <tr><td>FIFO + LRU</td><td>Arrival order</td><td>Short turns</td><td>No starvation (153.3 s p99); high p50 (82.6 s)</td></tr>
-                    <tr class="best-row"><td>SRT (oracle)</td><td>Fewest rem. turns</td><td>Long sessions</td><td><b>Best balance: &minus;38% E2E (2,315 s), 2.3 s p50, fair p99</b></td></tr>
-                    <tr><td>Small + Age 30s</td><td>Small &Delta;; wait &gt;30 s</td><td>Unaged large</td><td>Practical non-oracle (111.1 s p99); beats FIFO</td></tr>
-                    <tr class="starve-row"><td>Smallest + LRU</td><td>Smallest &Delta; HBM</td><td>Large contexts</td><td>Best p50 (1.6 s); <b>severe p99 starvation (1,389 s)</b></td></tr>
+                    <tr><td>Index order</td><td>Earliest conv ID</td><td>Late arrivals</td><td>Low p50 (3.0 s); unfair to late sessions</td></tr>
+                    <tr><td>FIFO + LRU</td><td>Arrival order</td><td>Short turns</td><td>No starvation (156.2 s p99); high p50 (81.4 s)</td></tr>
+                    <tr class="best-row"><td>SRT (oracle)</td><td>Fewest rem. turns</td><td>Long sessions</td><td><b>&minus;38% E2E (2,331 s), 2.7 s p50, bounded p99 (192.0 s)</b></td></tr>
+                    <tr><td>Small + Age 30s</td><td>Small &Delta;; wait &gt;30 s</td><td>Unaged large</td><td><b>Lowest p99 (117.7 s)</b>; 48.6 s p50; non-oracle</td></tr>
+                    <tr class="starve-row"><td>Smallest + LRU</td><td>Smallest &Delta; HBM</td><td>Large contexts</td><td>Low p50 (3.1 s); <b>severe p99 starvation (1,237 s)</b></td></tr>
                   </tbody>
                 </table>
               </div>
             </div>
 
             <div class="final-takeaway">
-              <span class="ft-tag">FINAL TAKEAWAY:</span> Designers should prioritize <b>CPU DRAM KV offloading</b> (42&times; p99 gain) and <b>completion-aware admission scheduling</b>—with <b>SRT (oracle)</b> achieving the best overall trade-off (<b>&minus;38% E2E</b>, <b>2.3 s p50</b>, non-starving <b>151.8 s p99</b>) and <b>Small + 30 s Aging</b> curing starvation practically (111.1 s p99)—rather than complex KV eviction (&lt;0.4% E2E stall on uncontended Gen5).
+              <span class="ft-tag">FINAL TAKEAWAY:</span> Designers should prioritize <b>CPU DRAM KV offloading</b> (44&times; p99 gain; 0.30–0.42 s at 0.008–0.012/s) and <b>completion-aware admission scheduling</b>—with <b>SRT (oracle)</b> cutting E2E <b>&minus;38%</b> (<b>2.7 s p50</b>, 192.0 s p99) and <b>Small + 30 s Aging</b> achieving lowest tail latency (<b>117.7 s p99</b>)—rather than complex KV eviction (&lt;0.4% E2E stall on uncontended Gen5).
             </div>
           </div>
 
