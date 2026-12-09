@@ -227,17 +227,17 @@ ADM = [
     ("Index order",            "idx",         "#64748b"),
     ("FIFO + LRU",             "lru",         "#3b82f6"),
     ("SRT (oracle)",           "srt",         "#13294B"),
-    ("Small + Age (30s)",      "small_age30", "#0d9488"),
+    ("Small + Age (10s)",      "small_age10", "#0d9488"),
     ("Smallest + LRU",         "smallest",    "#FF5F05"),
 ]
 fig, axs = plt.subplots(1, 3, figsize=(5.10, 1.40), sharey=True)
 y = np.arange(len(ADM))
 for ax, k, title, xlim in [
-    (axs[0], "ttft_p99",   "p99 TTFT (s)", 340),
-    (axs[1], "ttft_p50",   "p50 TTFT (s)", 125),
-    (axs[2], "mean_e2e_s", "Mean E2E (s)", 5400),
+    (axs[0], "ttft_p99",   "p99 TTFT (s)", 255),
+    (axs[1], "ttft_p50",   "p50 TTFT (s)", 36),
+    (axs[2], "mean_e2e_s", "Mean E2E (s)", 3350),
 ]:
-    vals = [ADM_DATA[p]["0.03"][k] for _, p, _ in ADM]
+    vals = [ADM_DATA[p]["0.02"][k] for _, p, _ in ADM]
     cols = [c for _, _, c in ADM]
     ax.barh(y, [min(v, xlim * 0.85) for v in vals], height=0.62, color=cols, zorder=3)
     for yi, v in zip(y, vals):
@@ -263,5 +263,5 @@ for lam in [0.012, 0.015, 0.020]:
           f"lru p99={OUT_SS['lru'][lam]['ttft_p99']:.1f} e2e={OUT_SS['lru'][lam]['mean_e2e_s']:.1f} | "
           f"anti evict_gb={OUT_SS['anti'][lam]['total_evicted_gb']:.0f} bel evict_gb={OUT_SS['bel'][lam]['total_evicted_gb']:.0f}")
 for lab, p, _ in ADM:
-    r = ADM_DATA[p]["0.03"]
+    r = ADM_DATA[p]["0.02"]
     print(f"ADM {lab}: p99={r['ttft_p99']:.1f} p50={r['ttft_p50']:.1f} e2e={r['mean_e2e_s']:.1f}")

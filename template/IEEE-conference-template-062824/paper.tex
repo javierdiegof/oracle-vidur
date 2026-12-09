@@ -47,13 +47,9 @@
 % \end{abstract}
 
 \begin{abstract}
-Multi-turn LLM agents routinely execute long conversations while pausing for extended external tool calls, leaving large KV caches idle in GPU memory (HBM). This combination of rapidly growing contexts and long idle periods makes efficient KV-cache management critical for maximizing GPU compute and memory utilization.
+Multi-turn LLM agents routinely execute long conversations while pausing for extended external tool calls, leaving large KV caches idle in GPU memory (HBM). This combination of rapidly growing contexts and long idle periods creates an acute trade-off between active batch concurrency and KV restoration overhead. Using a Vidur simulator calibrated for an NVIDIA H100 GPU and real \textit{SWE-bench} traces across continual streams of $N{=}200$ conversations, we isolate three serving design choices: recomputation versus CPU offloading, KV-cache eviction policy, and admission scheduling.
 
-In this work, we conduct an exploratory study of three key design choices in agentic LLM serving: recomputation versus CPU offloading, KV-cache eviction, and admission scheduling. We use Vidur calibrated for an NVIDIA H100 GPU and real \textit{SWE-bench} traces across continual streams of $N{=}200$ conversations spanning both steady-state and overloaded arrival rates.
-
-Our exploration reveals three main findings: (1) CPU DRAM offloading is critical for performance, as discarding and recomputing evicted KV blocks increases steady-state p99 inter-turn time to first token (TTFT) by $44\times$ at $\lambda{=}0.012$--$0.015\text{/s}$ and mean end-to-end latency by up to $7.9\times$; (2) once CPU offloading is enabled, eviction policy changes PCIe offload volume (by up to $2\times$) with negligible impact on latency---across eight policies (from random and LRU to a future-knowing oracle) and a zero-cost PCIe bound, TTFT and E2E remain similar because uncontended PCIe Gen5 utilization stays below $8\%$ and reload stalls under $0.4\%$; and (3) admission scheduling governs latency, throughput, and fairness: prioritizing shortest remaining turns (oracle SRT) cuts mean E2E latency by $38\%$ ($2{,}331\text{ s}$ vs.\ $3{,}733\text{ s}$ for FIFO) and median TTFT to $2.7\text{ s}$ ($192.0\text{ s}$ p99), while practical size-only scheduling ($3.1\text{ s}$ p50) starves large turns ($1{,}237\text{ s}$ p99) unless bounded by $30\text{ s}$ aging ($117.7\text{ s}$ p99).
-
-When ample host DRAM and uncontended PCIe bandwidth are available, system designers should prioritize CPU offloading and starvation-aware admission scheduling over complex KV eviction policies.
+Our exploration yields three main findings: (1) CPU DRAM offloading is essential---discarding and recomputing evicted KV blocks inflates steady-state p99 inter-turn time to first token (TTFT) by $44\times$ ($\lambda{=}0.012$--$0.015\text{/s}$) and mean end-to-end (E2E) latency by up to $7.9\times$; (2) once CPU offloading is enabled, eviction policy shifts PCIe offload volume by up to $2\times$ yet has negligible impact on latency across eight policies (from random and LRU to a future-knowing oracle) and a zero-cost PCIe bound, because uncontended PCIe Gen5 utilization stays below $8\%$ (reload stalls $<0.4\%$); and (3) admission scheduling governs tail latency and fairness---shortest-remaining-turns (oracle SRT) cuts mean E2E by $22\%$ ($1{,}536\text{ s}$ vs.\ $1{,}963\text{ s}$ for FIFO) at $2.1\text{ s}$ p50 ($175.9\text{ s}$ p99), while size-only scheduling ($1.9\text{ s}$ p50) starves large turns ($455.8\text{ s}$ p99) unless bounded by $10\text{ s}$ aging ($40.9\text{ s}$ p99). With ample host DRAM and uncontended PCIe bandwidth, systems should prioritize CPU offloading and starvation-aware admission over complex KV eviction policies.
 \end{abstract}
 
 
@@ -62,31 +58,21 @@ When ample host DRAM and uncontended PCIe bandwidth are available, system design
 % \end{IEEEkeywords}
 
 \section{Introduction}
-Autonomous LLM agents execute multi-turn workflows that alternate between GPU-resident prefill/decode phases and off-GPU tool invocations (e.g., bash execution, web search, code editing)~\cite{wang2024survey,abhyankar2024infercept}. Unlike single-turn chatbots, agent sessions accumulate tens to hundreds of thousands of context tokens over multiple turns, while their KV caches remain idle in GPU memory during tool invocations. This combination places significant pressure on GPU memory (HBM) capacity~\cite{abhyankar2024infercept,continuum2025}.
+Autonomous LLM agents execute multi-turn workflows alternating between GPU-resident prefill/decode phases and off-GPU tool invocations (e.g., bash execution, web search, code editing)~\cite{wang2024survey,abhyankar2024infercept}. Unlike single-turn chatbots, agent sessions accumulate tens of thousands of context tokens across turns while leaving their KV caches idle in GPU memory (HBM) during long tool waits, placing severe pressure on HBM capacity~\cite{abhyankar2024infercept,continuum2025}. Retaining idle KV caches avoids recomputation when sessions resume but restricts batch concurrency, whereas evicting idle caches frees HBM at the cost of recomputing or restoring KV state upon readmission.
 
-Retaining idle KV caches in HBM avoids recomputation when conversations resume but reduces the memory available to active conversations, potentially limiting GPU batch concurrency. Conversely, evicting idle KV caches increases the memory available to active conversations but introduces either recomputation or data transfer overhead upon readmission. The challenge is therefore to balance memory availability against the cost of restoring evicted KV caches.
+Serving engines address this trade-off along two paths. Default \textit{vLLM}~\cite{kwon2023efficient} unpins finished-turn blocks into an LRU prefix-cache pool and discards them under HBM pressure, forcing expensive \textit{recomputation} (re-prefill) on the next turn. Offloading systems (e.g., vLLM CPU swap, LMCache, SGLang~\cite{zheng2023sglang}) spill evicted blocks to a \textit{CPU DRAM tier}, while agent-aware schedulers~\cite{abhyankar2024infercept,continuum2025,lamps2024,bian2025tokencake} add TTL pinning or joint eviction-scheduling heuristics. Because prior proposals combine multiple optimizations simultaneously, the standalone impact of each design choice remains unclear. We systematically isolate three levers against oracle bounds: (1) recomputation versus CPU DRAM offloading, (2) idle KV eviction policy (including Belady oracle, anti-oracle, and zero-cost PCIe bounds), and (3) admission order at the GPU batch queue.
 
-Major serving engines handle idle KV caches in one of two ways. Default \textit{vLLM}~\cite{kwon2023efficient} unpins finished-turn blocks into an LRU prefix-cache pool and discards them when HBM fills, forcing expensive \textit{recomputation} (re-prefill) on the next turn. Newer extensions (e.g., vLLM CPU swap, LMCache, SGLang~\cite{zheng2023sglang}) introduce a \textit{CPU DRAM tier} to preserve evicted KV caches, while recent agent-aware systems~\cite{abhyankar2024infercept,continuum2025,lamps2024} propose TTL pinning or tool-time heuristics.
+\textbf{Main Findings.} Our evaluation yields three core findings:
 
-% To understand which design choices have the greatest impact on performance, we systematically explore both sides of the memory-management loop: \emph{eviction} (which \emph{idle} KV blocks are evicted from HBM) 
-% %including a future-knowing Belady oracle, an adversarial anti-oracle, and a zero-cost PCIe upper bound) 
-% and \emph{admission scheduling} (which ready conversation enters the GPU batch next). Our exploration includes both practical and idealized eviction policies, as well as a configuration with zero-cost PCIe transfers.
+\textit{(1) CPU offloading is critical:} Discarding evicted KV blocks forces expensive re-prefill once HBM spills, inflating p99 TTFT and mean E2E latency by $44\times$ and $7.9\times$ at $\lambda{=}0.015\text{/s}$ (already $44\times$ p99 at $0.012\text{/s}$).
 
+\textit{(2) Eviction shifts PCIe traffic, not latency:} Victim selection varies steady-state PCIe offload volume by up to $2\times$, yet latency remains virtually identical across all nine offloading configurations as PCIe utilization stays below $8\%$ (stalls $<0.4\%$).
 
-Although recent work has explored both KV-cache management and admission scheduling for multi-turn agentic workloads~\cite{abhyankar2024infercept,lamps2024,continuum2025,bian2025tokencake}, the proposed approaches often optimize multiple aspects of the serving system simultaneously. Consequently, it remains unclear how much each individual design choice contributes to overall serving performance and under which conditions it matters. To address this question, we systematically characterize the relative impact of three key design choices: (1) whether evicted KV blocks are discarded and recomputed or offloaded to CPU DRAM (\emph{recomputation versus CPU offloading}), (2) which idle KV blocks are evicted from HBM (\emph{eviction policy}), and (3) which ready conversation enters the GPU batch next (\emph{admission scheduling}). To assess the potential performance benefits of optimizing eviction decisions, we evaluate both practical and oracle-based eviction policies, as well as an idealized configuration with zero-cost PCIe transfers.
-
-
-\textbf{Main Findings.} Our evaluation reveals three main findings:
-
-\textit{(1) CPU offloading is critical for performance.} At $\lambda{=}0.015\text{/s}$, recomputation increases p99 inter-turn time to first token (TTFT) and mean end-to-end (E2E) latency by $44\times$ and $7.9\times$ versus LRU offloading (already $44\times$ p99 at $0.012\text{/s}$).
-
-\textit{(2) Eviction policy shifts PCIe traffic, not latency.} While victim choice alters steady-state PCIe offload volume by up to $2\times$, latency matches across all eight policies and a free-transfer bound because uncontended PCIe utilization stays below 8\% (reload stalls $<0.4\%$).
-
-\textit{(3) Admission scheduling sets the latency--fairness trade-off.} Shortest-remaining-turns (oracle SRT) slashes mean E2E by $38\%$ ($2{,}331\text{ s}$ vs.\ $3{,}733\text{ s}$ for FIFO) and median TTFT to $2.7\text{ s}$ ($192.0\text{ s}$ p99). Prioritizing smallest-memory turns drops median TTFT to $3.1\text{ s}$ but starves large turns ($1{,}237\text{ s}$ p99) unless paired with $30\text{ s}$ aging ($117.7\text{ s}$ p99, $48.6\text{ s}$ p50).
+\textit{(3) Admission scheduling governs the latency--fairness trade-off:} Shortest-remaining-turns (oracle SRT) cuts mean E2E by $22\%$ ($1{,}536\text{ s}$ vs.\ $1{,}963\text{ s}$ for FIFO) at $2.1\text{ s}$ p50 ($175.9\text{ s}$ p99). Size-only admission lowers p50 to $1.9\text{ s}$ but starves large turns ($455.8\text{ s}$ p99) unless paired with $10\text{ s}$ aging ($40.9\text{ s}$ p99, $17.9\text{ s}$ p50).
 
 
 \section{System Model and Simulator}
-We extend the Vidur LLM simulator~\cite{agrawal2024vidur} with multi-turn agent state transitions, paged KV-cache management, and a CPU DRAM offloading tier. Our simulator is calibrated for a single NVIDIA H100 GPU (Fig.~\ref{fig:arch}).
+We extend the Vidur LLM simulator~\cite{agrawal2024vidur} with multi-turn agent state transitions, paged KV-cache management, and a CPU DRAM offloading tier calibrated for an NVIDIA H100 GPU (Fig.~\ref{fig:arch}).
 
 % \begin{figure*}[t]
 % \centering
@@ -167,8 +153,8 @@ We extend the Vidur LLM simulator~\cite{agrawal2024vidur} with multi-turn agent 
         draw=black!55,
         rounded corners=2pt,
         align=center,
-        minimum height=0.95cm,
-        inner sep=5pt
+        minimum height=0.86cm,
+        inner sep=4.5pt
     },
     arr/.style={
         ->, thick, draw=black!75
@@ -196,13 +182,13 @@ We extend the Vidur LLM simulator~\cite{agrawal2024vidur} with multi-turn agent 
      Poisson arrivals ($\lambda$)};
 
 \node[box, fill=orange!12, minimum width=3.3cm,
-      below=0.8cm of arrivals]
+      below=0.78cm of arrivals]
     (waitq)
     {\textbf{Admission Queue}\\
      \texttt{WAITING}};
 
 \node[box, fill=green!12, minimum width=3.3cm,
-      below=1.2cm of waitq]
+      below=1.05cm of waitq]
     (tools)
     {\textbf{External Tools}\\
      \texttt{TOOL}};
@@ -215,7 +201,7 @@ We extend the Vidur LLM simulator~\cite{agrawal2024vidur} with multi-turn agent 
      \texttt{PREFILL} / \texttt{DECODE}};
 
 \node[box, fill=blue!6, minimum width=4.2cm,
-      below=1.2cm of engine]
+      below=1.00cm of engine]
     (kvpool)
     {\textbf{HBM KV Cache}\\
      48 / 64\,GiB, 16-token blocks};
@@ -227,7 +213,7 @@ We extend the Vidur LLM simulator~\cite{agrawal2024vidur} with multi-turn agent 
         fill=blue!2,
         rounded corners=3pt,
         fit=(engine)(kvpool),
-        inner sep=10pt,
+        inner sep=9pt,
         label=above:{\textbf{NVIDIA H100 GPU}}
     ] (gpu) {};
 \end{scope}
@@ -291,15 +277,15 @@ We extend the Vidur LLM simulator~\cite{agrawal2024vidur} with multi-turn agent 
 
 % --- GPU-to-CPU offloading ---
 \draw[data]
-    ([yshift=7pt]kvpool.east) --
+    ([yshift=9pt]kvpool.east) --
     node[midway, above] { Evict / Offload}
-    ([yshift=7pt]dram.west);
+    ([yshift=9pt]dram.west);
 
 % --- CPU-to-GPU reloading ---
 \draw[data]
-    ([yshift=-7pt]dram.west) --
+    ([yshift=-9pt]dram.west) --
     node[midway, below] {Reload}
-    ([yshift=-7pt]kvpool.east);
+    ([yshift=-9pt]kvpool.east);
 
 
 % --- PCIe specification ---
@@ -310,66 +296,38 @@ We extend the Vidur LLM simulator~\cite{agrawal2024vidur} with multi-turn agent 
 
 \end{tikzpicture}
 
-\caption{Overview of the modeled agentic LLM serving system.
-Steps 1--4 illustrate the conversation lifecycle.
-Under HBM capacity pressure, idle KV blocks are offloaded
-to CPU DRAM and reloaded upon readmission, or discarded
-and recomputed in the recomputation baseline.}
+\caption{Agentic LLM serving loop in our calibrated H100 simulator (steps 1--4). Under HBM pressure, idle KV blocks offload to CPU DRAM and reload on readmission, or are discarded and recomputed in the no-offload baseline.}
 \label{fig:arch}
 \end{figure*}
 
 
-\textbf{Conversation Lifecycle.} As shown in Fig.~\ref{fig:arch}, each session arrives according to a Poisson process and enters the \texttt{WAITING} queue (step~1). Once admitted (step~2), it executes \texttt{PREFILL} and \texttt{DECODE}, growing its KV cache. Upon invoking a tool (step~3), the session transitions to \texttt{TOOL}, leaving its KV cache idle in HBM. Under memory pressure, idle KV blocks are offloaded to CPU DRAM or discarded in the recomputation baseline. Upon tool completion (step~4), the session re-enters \texttt{WAITING}. Evicted blocks are restored upon readmission through reloading or recomputation. This process repeats until the conversation completes (\texttt{DONE}), and its KV blocks are freed.
+\textbf{Conversation Lifecycle.} As shown in Fig.~\ref{fig:arch}, each session arrives under a Poisson process into \texttt{WAITING} (step~1). Upon admission (step~2), it executes \texttt{PREFILL} and \texttt{DECODE}, expanding its KV cache, before transitioning to \texttt{TOOL} during tool invocations (step~3) with idle KV blocks left in HBM. Under memory pressure, idle blocks offload to CPU DRAM (or are discarded under recomputation). Completed tool calls re-enter \texttt{WAITING} (step~4) and restore evicted blocks until \texttt{DONE}.
 
+\textbf{Hardware \& Cost Model.} We model a $32$-layer LLaMA configuration ($128$ KiB/token, $2$ MiB per $16$-token block) with a $48$ GiB HBM KV pool ($24{,}576$ blocks), $50\text{ ms}$ ($0.05\text{ s}$) scheduling epochs, Vidur H100 prefill/decode step times, and a bidirectional $46\text{ GiB/s}$ PCIe Gen5 link. Active \texttt{PREFILL}/\texttt{DECODE} KV blocks remain pinned; both \texttt{TOOL} and \texttt{WAITING} blocks are evictable to prevent hold-and-wait HBM deadlocks when tool calls return concurrently.
 
-
-\textbf{Hardware \& Cost Model.} We model a $32$-layer LLaMA-style configuration with a KV-cache footprint of $128$ KiB per token, and $2$ MiB per $16$-token block.
-%, $2\text{ MiB}$ per 16-token block; $24{,}576$ blocks at $48\text{ GB}$ HBM)
-We allocate $48$ GiB of HBM capacity for KV-cache storage, corresponding to $24,576$ blocks.
-We step admission and GPU batch execution at a $50\text{ ms}$ polling interval ($0.05\text{ s}$), use Vidur's calibrated H100 prefill/decode step times, and model a bidirectional $46\text{ GiB/s}$ PCIe Gen5 link. KV cache blocks belonging to active \texttt{PREFILL}/\texttt{DECODE} sessions are never evicted; only idle \texttt{TOOL} or \texttt{WAITING} sessions are eligible for eviction.
-%(never \texttt{TOOL}-only, as strictly forbidding \texttt{WAITING} eviction causes hold-and-wait HBM deadlocks when tool calls finish concurrently).
-Allowing eviction of \texttt{WAITING} sessions is necessary to avoid hold-and-wait HBM deadlocks when multiple tool calls finish concurrently.
-
-
-\textbf{Performance Metrics.} We evaluate two primary latency metrics: inter-turn TTFT and end-to-end (E2E) conversation latency. Inter-turn TTFT measures the time from the completion of a tool invocation to the generation of the first token of the subsequent turn, including admission queueing, KV-cache restoration, and prefill. E2E latency measures the time from the arrival of a conversation until its final turn completes. We report median (p50) and tail (p99) inter-turn TTFT, as well as mean E2E latency.
-
-
-\textbf{Workloads.} We evaluate real multi-turn traces from \textit{SWE-bench} (exgentic, median peak context $34\text{K}$ tokens, mean of $43.6$ turns per conversation, mean tool wait of $322\text{ s}$) under Poisson arrivals. We simulate continual streams of $N{=}200$ conversations in round-robin order across $\lambda \in [0.008, 0.020]\text{/s}$ (steady state to queue build-up) plus $\lambda{=}0.030\text{/s}$ for overloaded admission evaluation.
-%$\lambda \in [0.010, 0.030]\text{/s}$.
-
-\textbf{Policies.} 
-% Unless otherwise noted, all eviction experiments use \textbf{FIFO} admission (\texttt{order="age"}, uncapped) and vary only the KV-cache eviction and reload mechanisms. We evaluate ten configurations: \textbf{Drop \& recompute} (no CPU offloading tier); 
-% six block-level eviction policies (\textbf{Anti-oracle}: prioritizes \texttt{WAITING} sessions and then \texttt{TOOL} sessions whose tool calls finish soonest; \textbf{LRU}: prioritizes sessions whose KV caches have been idle the longest; 
-% \textbf{Belady oracle}: prioritizes sessions whose tool calls finish furthest in the future and uses just-in-time reloading; \textbf{Smallest-first}: prioritizes sessions with the smallest KV caches; \textbf{Largest-first}: prioritizes sessions with the largest KV caches; and \textbf{Random}: selects victims randomly); two full-conversation eviction policies (\textbf{Full-conversation LRU} and \textbf{Full-conversation Largest-first}); and an idealized \textbf{Free Transfers} configuration (LRU with effectively unlimited PCIe bandwidth, modeled by increasing the baseline bandwidth by \(10^4\)).
-Table~\ref{tab:policies} summarizes the ten KV-cache management configurations we evaluate. These include a recomputation baseline, six block-level and two conversation-level CPU offloading policies, and an idealized configuration with effectively unlimited PCIe bandwidth (modeled by increasing the baseline PCIe bandwidth by \(10^4\)). Block-level policies evict only as many KV blocks as needed, whereas conversation-level policies evict the entire KV cache of a victim session. Unless otherwise noted, all eviction experiments use uncapped FIFO admission scheduling.
-
-
+\textbf{Metrics, Workloads \& Policies.} We evaluate median (p50) and tail (p99) \emph{inter-turn TTFT} (tool completion to first generated token, including queueing, reload, and prefill) alongside \emph{mean E2E} latency. We simulate continual round-robin streams of $N{=}200$ real \textit{SWE-bench} traces (median peak context $34\text{K}$ tokens, $43.6$ mean turns, $322\text{ s}$ mean tool wait) across $\lambda \in [0.008, 0.020]\text{/s}$. Table~\ref{tab:policies} summarizes the ten KV configurations evaluated under uncapped FIFO admission unless noted.
 
 \begin{table}[t]
 \centering
 \caption{Evaluated KV-cache management configurations.}
 \label{tab:policies}
-\small
+\footnotesize
 \setlength{\tabcolsep}{3pt}
+\renewcommand{\arraystretch}{1.08}
 \begin{tabularx}{\columnwidth}{@{}llX@{}}
 \toprule
 \textbf{Policy} & \textbf{Gran.} & \textbf{Description} \\
 \midrule
-\multicolumn{3}{@{}l}{\textit{Recomputation baseline}} \\
-Drop \& Recompute & Block & Discard KV blocks and recompute upon readmission. \\
-\midrule
-\multicolumn{3}{@{}l}{\textit{CPU offloading policies}} \\
-Anti-oracle & Block & Prioritize waiting sessions, then earliest tool completions. \\
-LRU & Block & Prioritize least recently inactive sessions. \\
+Drop \& Recompute & No-CPU & Discard evicted KV blocks; re-prefill on reuse. \\
+Anti-oracle & Block & Prioritize \texttt{WAITING}, then earliest tool completions. \\
+LRU & Block & Evict least recently inactive sessions. \\
 Belady oracle & Block & Prioritize latest tool completions; reload just in time. \\
-Smallest-first & Block & Prioritize smallest KV caches. \\
-Largest-first & Block & Prioritize largest KV caches. \\
+Smallest-first & Block & Evict smallest KV caches first. \\
+Largest-first & Block & Evict largest KV caches first. \\
 Random & Block & Select victim sessions randomly. \\
-Full-conv LRU & Conv. & Evict the entire least recently inactive KV cache. \\
-Full-conv Largest & Conv. & Evict the entire largest KV cache. \\
-\midrule
-\multicolumn{3}{@{}l}{\textit{Idealized configuration}} \\
-Free Transfers & Block & LRU with effectively unlimited PCIe bandwidth. \\
+Full-conv LRU & Conv. & Evict entire least recently inactive KV cache. \\
+Full-conv Largest & Conv. & Evict entire largest KV cache. \\
+Free Transfers & Ideal & Block LRU with $10^4\times$ PCIe bandwidth. \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -380,15 +338,12 @@ Free Transfers & Block & LRU with effectively unlimited PCIe bandwidth. \\
 \begin{figure}[t]
 \centering
 \includegraphics[width=\columnwidth]{figures/v2/fig1_offload_vs_recompute.pdf}
-\caption{CPU tier vs.\ recomputation and replacement policy bounds across arrival rates (top: p99 TTFT, log scale; bottom: mean E2E; $N{=}200$, \textit{SWE-bench}, 48\,GB HBM, FIFO admission). Without CPU offloading, recomputation diverges once HBM spills ($\lambda \ge 0.012\text{/s}$), whereas all four CPU-tier policies stay identical.}
+\caption{CPU tier vs.\ recomputation and policy bounds across arrival rates (top: p99 TTFT, log scale; bottom: mean E2E; $N{=}200$, \textit{SWE-bench}, 48\,GiB HBM, FIFO). Without CPU offloading, recomputation diverges once HBM spills ($\lambda \ge 0.012\text{/s}$).}
 \label{fig:fig1}
 \end{figure}
 
 \subsection{CPU Tier vs.\ Recomputation}
-% Fig.~\ref{fig:fig1} compares \textbf{Drop \& recompute} against four CPU-tier eviction policies across $\lambda \in [0.010, 0.030]\text{/s}$ ($N{=}200$). At $\lambda{=}0.010\text{/s}$, almost all sessions fit in HBM ($1.2\text{ s}$ p99 TTFT, $613\text{ s}$ E2E). As soon as HBM spills at $\lambda{=}0.015\text{/s}$, recomputing discarded KV consumes massive GPU prefill compute, slashing the sustainable service rate: \textbf{Drop \& recompute} suffers $259.1\text{ s}$ p99 TTFT ($42\times$ worse) and $6{,}118\text{ s}$ mean E2E ($7.2\times$ worse) compared to CPU offloading ($5.8$--$6.2\text{ s}$ p99 TTFT, $846$--$849\text{ s}$ E2E). Across 21 paired 40-conversation workloads at $\lambda{=}0.15\text{/s}$, Drop \& recompute similarly adds $+74\%$--$136\%$ mean E2E and $\sim 2\times$ p99 TTFT on both \textit{SWE-bench} and \textit{BrowseComp+} (48/64\,GB).
-
-Fig.~\ref{fig:fig1} compares \textit{Drop \& Recompute} against four CPU-offloading configurations across $\lambda \in [0.008, 0.020]\text{/s}$ ($N{=}200$). At $\lambda{=}0.008$--$0.012\text{/s}$, LRU maintains sub-second p99 inter-turn TTFT ($0.30$--$0.42\text{ s}$, $559$--$668\text{ s}$ E2E), even while spilling up to $12.6\text{ GB}$ to DRAM at $0.012\text{/s}$. In contrast, \textit{Drop \& Recompute} inflates p99 TTFT to $18.4\text{ s}$ at $\lambda{=}0.012\text{/s}$ ($44\times$ worse), and at $\lambda{=}0.015\text{/s}$ incurs $259.6\text{ s}$ p99 TTFT ($44\times$) and $6{,}585\text{ s}$ mean E2E ($7.9\times$) versus LRU offloading ($5.9\text{ s}$ p99, $838\text{ s}$ E2E). 
-Recomputing evicted KV blocks introduces additional prefill operations that compete with the execution of other conversations for GPU resources, potentially increasing admission queueing delays.
+Fig.~\ref{fig:fig1} compares \textit{Drop \& Recompute} against four CPU-offloading policies across $\lambda \in [0.008, 0.020]\text{/s}$ ($N{=}200$). At $\lambda{=}0.008$--$0.012\text{/s}$, LRU sustains sub-second p99 TTFT ($0.30$--$0.42\text{ s}$, $559$--$668\text{ s}$ E2E) even while spilling up to $12.6\text{ GB}$ to host DRAM at $0.012\text{/s}$. In contrast, \textit{Drop \& Recompute} already climbs to $18.4\text{ s}$ p99 TTFT at $\lambda{=}0.012\text{/s}$ ($44\times$ worse), and at $\lambda{=}0.015\text{/s}$ incurs $259.6\text{ s}$ p99 TTFT ($44\times$) and $6{,}585\text{ s}$ mean E2E ($7.9\times$) versus LRU offloading ($5.9\text{ s}$ p99, $838\text{ s}$ E2E), because recomputing discarded KV consumes GPU prefill compute and stalls queued conversations.
 
 
 % \subsection{Steady-State Saturation and 9-Policy Invariance}
@@ -445,56 +400,21 @@ Recomputing evicted KV blocks introduces additional prefill operations that comp
 
 \subsection{Sensitivity to Eviction Policies}
 
-To investigate whether the choice of eviction policy affects performance under both unsaturated and saturated conditions, Fig.~\ref{fig:fig2} tracks the \texttt{WAITING} queue over time and compares eight eviction policies and the idealized free-transfer configuration across different arrival rates.
+To test whether replacement policy affects serving performance once CPU offloading is enabled, Fig.~\ref{fig:fig2} and Table~\ref{tab:ninepol} evaluate all nine CPU-offloading configurations across both unsaturated steady state and queue build-up.
 
 \begin{figure}[t]
 \centering
 \includegraphics[width=\columnwidth]{figures/v2/fig2_steady_state_and_9pol.pdf}
-\caption{Left: Evolution of the \texttt{WAITING} queue during conversation arrivals under unsaturated and saturated conditions. Right: p99 inter-turn TTFT across nine CPU-offloading configurations and varying arrival rates.}
+\caption{Left: \texttt{WAITING} queue over time across $\lambda$. Right: p99 inter-turn TTFT across all nine CPU-offloading policies.}
 \label{fig:fig2}
 \end{figure}
 
-% \begin{table}[t]
-% \centering
-% \caption{Performance and eviction statistics of nine CPU-offloading configurations under steady-state and overloaded conditions ($N{=}200$, 48\,GiB HBM).}
-% \label{tab:ninepol}
-% \setlength{\tabcolsep}{3.5pt}
-% \resizebox{\columnwidth}{!}{
-% \begin{tabular}{@{}lcccccc@{}}
-% \toprule
-% & \multicolumn{3}{c}{$\lambda = 0.015\text{/s}$ (Steady State)}
-% & \multicolumn{3}{c}{$\lambda = 0.030\text{/s}$ (Overload)} \\
-% \cmidrule(lr){2-4} \cmidrule(lr){5-7}
-% \textbf{Policy}
-% & \textbf{p99 TTFT}
-% & \textbf{E2E}
-% & \textbf{Evictions (Vol.)}
-% & \textbf{p99 TTFT}
-% & \textbf{E2E}
-% & \textbf{Evictions (Vol.)} \\
-% \midrule
-% Anti-oracle (paged)    & 5.9\,s & 846.9\,s & 33.5K (5.3\,TB) & 157.0\,s & 3743\,s & 15.5K (22.5\,TB) \\
-% LRU (paged)            & 6.2\,s & 849.1\,s & 30.4K (3.4\,TB) & 153.3\,s & 3733\,s & 15.7K (22.3\,TB) \\
-% Belady oracle (paged)  & 5.8\,s & 846.4\,s & 34.4K (2.6\,TB) & 162.2\,s & 3734\,s & 96.5K (23.4\,TB) \\
-% Smallest-first (paged) & 5.9\,s & 847.0\,s & 30.8K (3.7\,TB) & 155.6\,s & 3738\,s & 15.5K (22.4\,TB) \\
-% Largest-first (paged)  & 6.0\,s & 845.8\,s & 30.0K (3.4\,TB) & 155.1\,s & 3735\,s & 15.7K (22.3\,TB) \\
-% Random (paged)         & 5.5\,s & 845.4\,s & 30.7K (3.5\,TB) & 156.5\,s & 3744\,s & 15.8K (22.3\,TB) \\
-% Full-conv LRU          & 5.6\,s & 847.0\,s & 1.2K (4.3\,TB)  & 153.8\,s & 3732\,s & 6.5K (22.5\,TB) \\
-% Full-conv Largest      & 6.0\,s & 846.0\,s & 1.2K (4.4\,TB)  & 154.7\,s & 3729\,s & 6.5K (22.5\,TB) \\
-% \midrule
-% Free Transfers (bound) & 6.2\,s & 848.1\,s & 30.1K (3.5\,TB) & 151.3\,s & 3729\,s & 15.8K (22.3\,TB) \\
-% \bottomrule
-% \end{tabular}}
-% \end{table}
-
-
 \begin{table}[t]
 \centering
-\caption{Performance and eviction statistics under steady-state
-and overloaded conditions ($N{=}200$, 48\,GiB HBM).}
+\caption{Performance and eviction statistics under steady-state and overloaded conditions ($N{=}200$, 48\,GiB HBM).}
 \label{tab:ninepol}
 \setlength{\tabcolsep}{2pt}
-\renewcommand{\arraystretch}{1.15}
+\renewcommand{\arraystretch}{1.10}
 \resizebox{\columnwidth}{!}{
 \begin{tabular}{@{}lcccccc@{}}
 \toprule
@@ -523,37 +443,26 @@ Free Transfers   & 5.6 & 838.5 & 28.8K (3.1T) & 66.9 & 1960 & 17.9K (22.2T) \\
 \end{tabular}}
 \vspace{2pt}
 
-{\footnotesize p99 refers to inter-turn TTFT.
-Evictions report event counts and transferred volume in TB
-(in parentheses).}
+{\footnotesize p99 refers to inter-turn TTFT. Evictions report event counts and transferred volume in TB (in parentheses).}
 \end{table}
 
-
-As shown in Fig.~\ref{fig:fig2} and Table~\ref{tab:ninepol}, at $\lambda{=}0.015\text{/s}$, the system operates in an unsaturated regime in which CPU offloading is active. The \texttt{WAITING} queue remains bounded (at most four conversations) and periodically drains to zero, despite nearly 29K eviction events under LRU.
-
-Nevertheless, all nine configurations---including \textit{Random}, \textit{Anti-oracle}, \textit{Belady oracle}, and \textit{Free Transfers}---achieve comparable performance, with p99 inter-turn TTFT ranging from 5.4 to 6.2\,s and mean E2E latency ranging from 837 to 840\,s. Similar behavior is observed under overload.
-
-Interestingly, the evaluated policies exhibit substantially different PCIe transfer volumes. At $\lambda{=}0.015\text{/s}$, \textit{Belady oracle} offloads 49.5\% less data than \textit{Anti-oracle} ($2.5\text{ TB}$ vs.\ $5.0\text{ TB}$), yet achieves nearly identical p99 TTFT and mean E2E latency. Thus, eviction policy alters interconnect demand, but reducing PCIe transfers yields negligible latency gains while link utilization stays far from saturation.
-
-
+At $\lambda{=}0.015\text{/s}$, the \texttt{WAITING} queue stays bounded ($\le 4$ conversations) and repeatedly drains to zero despite nearly $29\text{K}$ LRU evictions. Yet all nine configurations---from \textit{Random} and \textit{Anti-oracle} to \textit{Belady oracle} and \textit{Free Transfers}---achieve nearly identical performance: $5.4$--$6.2\text{ s}$ p99 TTFT and $837$--$840\text{ s}$ mean E2E, with the same invariance under overload ($0.020\text{/s}$). Although \textit{Belady oracle} offloads $49.5\%$ less data than \textit{Anti-oracle} ($2.5\text{ TB}$ vs.\ $5.0\text{ TB}$ at $0.015\text{/s}$), reducing PCIe volume brings no latency improvement because the interconnect never bottlenecks execution.
 
 \subsection{Why Eviction Policies Barely Affect Latency}
+Fig.~\ref{fig:fig3} decomposes mean E2E latency across arrival rates. Two factors explain this invariance:
 
+\textit{Negligible reload stalls.} Reload stalls average $0$--$4.46\text{ s}$ per conversation ($\le 0.32\%$ of E2E). Even when \textit{Anti-oracle} offloads twice as much KV state as \textit{Belady oracle} at $0.015\text{/s}$, it adds only $0.22\text{ s}$ of stall time per conversation.
 
-Fig.~\ref{fig:fig3} decomposes E2E latency across arrival rates. Two observations explain why a $2\times$ change in offload traffic barely affects serving latency.
-
-\textit{Negligible reload stalls.} Reload stalls average 0--4.46\,s per conversation, accounting for at most 0.32\% of E2E latency. Despite offloading nearly twice as much data as \textit{Belady oracle} at $\lambda{=}0.015\text{/s}$, \textit{Anti-oracle} incurs only 0.22\,s of additional stall time per conversation.
-
-\textit{Low PCIe bandwidth utilization.} Once the GPU batch saturates ($\lambda \ge 0.018\text{/s}$), GPU-to-CPU traffic plateaus at 1.6--1.8\,GB/s, keeping round-trip PCIe Gen5 utilization below 8\% and absorbing policy-level traffic differences without link contention.
+\textit{Low PCIe bandwidth utilization.} Once batching saturates ($\lambda \ge 0.018\text{/s}$), GPU-to-CPU traffic plateaus at $1.6$--$1.8\text{ GB/s}$, keeping round-trip PCIe Gen5 utilization below $8\%$ and absorbing policy-level traffic differences cleanly.
 
 \begin{figure}[t]
 \centering
 \includegraphics[width=\columnwidth]{figures/v2/fig3_runtime_breakdown.pdf}
-\caption{Breakdown of mean end-to-end latency per conversation across arrival rates ($N{=}200$, \textit{SWE-bench}, 48\,GiB HBM, FIFO admission, LRU eviction). Reload stalls account for less than 0.4\% of end-to-end latency across all evaluated arrival rates.}
+\caption{Mean E2E breakdown per conversation across $\lambda$ ($N{=}200$, \textit{SWE-bench}, 48\,GiB HBM, FIFO + LRU). Reload stalls stay $\le 0.32\%$ of E2E across all evaluated arrival rates.}
 \label{fig:fig3}
 \end{figure}
 
-These observations explain why even an idealized configuration that eliminates PCIe transfer costs provides negligible performance improvements. In contrast to KV-cache reload stalls, admission queueing becomes increasingly significant as the arrival rate increases, motivating our exploration of admission scheduling policies. \textit{Generalization:} We confirmed the same eviction latency invariance in an additional $N{=}200$ sweep at 64\,GiB HBM ($20.0$--$20.6\text{ s}$ p99 TTFT and $1{,}239\text{ s}$ E2E across all offloading policies at $\lambda{=}0.018\text{/s}$, vs.\ $252.7\text{ s}$ and $6{,}028\text{ s}$ for recomputation) and across 21 paired 40-conversation workloads on \textit{SWE-bench} and \textit{BrowseComp+} (48/64\,GiB, TOST-equivalent within $\pm 5\%$ p99 TTFT and $\pm 1\%$ E2E).
+\textit{Generalization:} We confirmed the same eviction latency invariance in an additional $N{=}200$ sweep at 64\,GiB HBM ($20.0$--$20.6\text{ s}$ p99 TTFT, $1{,}239\text{ s}$ E2E at $\lambda{=}0.018\text{/s}$ vs.\ $252.7\text{ s}$ and $6{,}028\text{ s}$ for recomputation) and across 21 paired 40-conversation workloads on \textit{SWE-bench} and \textit{BrowseComp+} (48/64\,GiB, TOST-equivalent within $\pm 5\%$ p99 TTFT and $\pm 1\%$ E2E).
 
 
 % \section{Admission Scheduling Sets the Tail and Fairness}
@@ -576,66 +485,52 @@ These observations explain why even an idealized configuration that eliminates P
 
 \section{Impact of Admission Scheduling on Performance and Fairness}
 
-While KV-cache eviction policy mainly alters PCIe transfer volume with minimal latency impact under uncontended links, \emph{admission scheduling}---which determines which \texttt{WAITING} turn enters the active GPU batch next---significantly affects latency and fairness across conversations. Fig.~\ref{fig:fig4} illustrates the performance trade-offs of different admission scheduling policies.
+While KV-cache eviction policy primarily shifts PCIe traffic without moving serving latency, \emph{admission scheduling}---deciding which \texttt{WAITING} turn enters the GPU batch next---directly governs latency, throughput, DRAM residency, and fairness once queues accumulate. At unsaturated load ($\lambda{=}0.015\text{/s}$, $\text{maxQ} \le 6$), all five admission policies perform identically ($0.10$--$0.11\text{ s}$ p50, $5.1$--$6.1\text{ s}$ p99, $836$--$841\text{ s}$ E2E). Once arrival load crosses saturation at $\lambda{=}0.020\text{/s}$ (Fig.~\ref{fig:fig4} and Table~\ref{tab:admission}), admission order splits performance sharply across five regimes:
 
 \begin{figure}[t]
 \centering
 \includegraphics[width=\columnwidth]{figures/v2/fig4_admission_tradeoffs.pdf}
-\caption{Performance trade-offs of different admission scheduling policies ($N{=}200$, \textit{SWE-bench}, 48\,GiB HBM, $\lambda{=}0.030\text{/s}$).}
+\caption{Performance trade-offs of admission scheduling policies ($N{=}200$, \textit{SWE-bench}, 48\,GiB HBM, $\lambda{=}0.020\text{/s}$).}
 \label{fig:fig4}
 \end{figure}
 
-% \begin{itemize}
-%     \item \textit{Index order:} Admitting turns based on conversation ID prioritizes earlier conversations, achieving the lowest mean E2E latency (3,367.1\,s without a cap, compared to 3,733.0\,s for FIFO) and a median inter-turn TTFT of 2.4\,s. However, this policy systematically disadvantages later-arriving conversations, resulting in a p99 inter-turn TTFT of 134\,s (115.8--137.1\,s across 40-conversation bursts).
+\textit{Index order.} Prioritizing sessions by conversation ID lets early conversations finish quickly once started, achieving low median inter-turn TTFT ($2.7\text{ s}$) and $1{,}857.6\text{ s}$ mean E2E ($-5.4\%$ vs.\ FIFO). However, late-arriving sessions are systematically deferred at the entrance gate, pushing p99 first-turn admission wait to $1{,}775.8\text{ s}$ ($492.9\text{ s}$ mean first-turn wait vs.\ $24.1\text{ s}$ under FIFO) and inter-turn p99 TTFT to $124.1\text{ s}$.
 
-%     \item \textit{FIFO:} Admitting ready turns in arrival order avoids systematically prioritizing particular conversations. Compared to Index order, FIFO significantly reduces p99 inter-turn TTFT in 40-conversation bursts (29.9\,s), but increases median inter-turn TTFT to 82.6\,s in continuous streams. Introducing a fixed 300K-token cap limits batch concurrency and degrades all three latency metrics: p99 inter-turn TTFT (174.2\,s), median inter-turn TTFT (94.6\,s), and mean E2E latency (4,036.7\,s).
+\textit{FIFO + LRU.} Serving waiting turns strictly by queue arrival age prevents starvation across conversations, maintaining the lowest p99 E2E among non-index policies ($4{,}794.4\text{ s}$) and a balanced $68.7\text{ s}$ p99 TTFT ($67.9\text{ s}$ first-turn p99). Because every turn queues behind long active agent turns, however, FIFO inflates median TTFT to $25.4\text{ s}$ and peaks at $42$ waiting conversations ($43.4\text{ GB}$ offloaded DRAM).
 
-%     \item \textit{Smallest-needed:} Prioritizing turns that require the fewest additional HBM blocks reduces median inter-turn TTFT to 1.6\,s. However, this policy systematically disadvantages turns with larger memory requirements in continuous streams, increasing p99 inter-turn TTFT to 1,389.0\,s and mean E2E latency to 3,909.5\,s.
+\textit{Shortest-remaining-turns (SRT oracle).} Prioritizing sessions with the fewest remaining turns minimizes active queue buildup ($\text{maxQ}{=}27$) and CPU DRAM footprint ($35.9\text{ GB}$, $-17\%$ vs.\ FIFO), cutting mean E2E latency by $22\%$ ($1{,}536.2\text{ s}$) and median TTFT to $2.1\text{ s}$. Because newly arriving long sessions yield to older near-complete ones, SRT shifts delay to fresh sessions ($2{,}036.7\text{ s}$ first-turn p99, $175.9\text{ s}$ overall p99 TTFT), serving as an ideal throughput benchmark.
 
-%     \item \textit{Cooperative:} Combining a 1\,s FIFO age guard with backfilling and soft caps reduces median inter-turn TTFT (77.6\,s) and mean E2E latency (3,688.7\,s) relative to FIFO, at the cost of a moderate increase in p99 inter-turn TTFT (175.2\,s).
-% \end{itemize}
+\textit{Smallest-needed + LRU.} Admitting the turn needing the fewest additional HBM blocks gives brand-new turn-1 requests instant entry ($1.3\text{ s}$ mean, $9.3\text{ s}$ first-turn p99) and the lowest median TTFT ($1.9\text{ s}$). Once those sessions accumulate large $20\text{--}60\text{K}$ KV contexts, however, subsequent turns are repeatedly bypassed and evicted while waiting---blowing up inter-turn p99 TTFT to $455.8\text{ s}$ ($6.6\times$ worse than FIFO), degrading mean E2E by $+30\%$ ($2{,}553.1\text{ s}$, p99 E2E $12{,}038\text{ s}$), and inflating CPU DRAM usage $2.5\times$ ($109.4\text{ GB}$) by hoarding stalled contexts.
 
-\textit{Index order.} Admitting turns by conversation ID prioritizes earlier conversations, achieving low median inter-turn TTFT ($3.0\text{ s}$) and $3{,}387.4\text{ s}$ mean E2E latency ($136.4\text{ s}$ p99 TTFT), while systematically disadvantaging later-arriving sessions.
+\textit{Smallest-needed + Aging ($10\text{ s}$).} Pairing size-based admission with a $10\text{ s}$ queue-age promotion threshold eliminates this large-context starvation without oracle knowledge. Promoting turns once wait age exceeds $10\text{ s}$ collapses p99 TTFT by $11.2\times$ relative to unaged \textit{Smallest-needed} ($40.9\text{ s}$, $41\%$ below FIFO), trims median TTFT to $17.9\text{ s}$ ($30\%$ below FIFO), bounds first-turn p99 at $36.9\text{ s}$, and restores peak CPU DRAM to $40.9\text{ GB}$ at near-FIFO E2E ($2{,}008.0\text{ s}$).
 
-\textit{FIFO.} Admitting ready turns in arrival order prevents systematic starvation ($156.2\text{ s}$ p99 TTFT), sharing queueing delay evenly ($81.4\text{ s}$ median TTFT, $3{,}733.1\text{ s}$ mean E2E).
-
-\textit{Shortest-remaining-turns (SRT).} An oracle-style policy that prioritizes conversations closest to completion cuts mean E2E latency by $38\%$ relative to FIFO ($2{,}331.4\text{ s}$ vs.\ $3{,}733.1\text{ s}$) and drops median TTFT to $2.7\text{ s}$ with bounded tail ($192.0\text{ s}$ vs.\ $156.2\text{ s}$ p99 TTFT). Because remaining turn count is unknown in practice, SRT establishes both the ideal throughput target and a motivating benchmark for completion-aware schedulers.
-
-\textit{Smallest-needed and Aging ($30\text{ s}$).} Prioritizing turns requiring the fewest additional HBM blocks achieves near-minimal median TTFT ($3.1\text{ s}$) by admitting small turns immediately, but starves large-context turns ($1{,}237.3\text{ s}$ p99 TTFT, $3{,}928.5\text{ s}$ mean E2E). Adding a $30\text{ s}$ aging threshold promotes waiting turns once their queue age exceeds $30\text{ s}$, achieving the lowest tail latency ($117.7\text{ s}$ p99 TTFT) and lower median TTFT ($48.6\text{ s}$) than FIFO at equivalent mean E2E ($3{,}737.0\text{ s}$) without oracle knowledge.
+\textit{Aging sensitivity \& higher overload.} The optimal aging threshold scales with queue depth: at $\lambda{=}0.020\text{/s}$ (FIFO p50 $25.4\text{ s}$), tighter $10\text{ s}$ aging beats $15\text{ s}$ ($48.7\text{ s}$ p99, $19.4\text{ s}$ p50) and $30\text{ s}$ ($55.6\text{ s}$ p99, $27.4\text{ s}$ p50). Under heavier overload ($\lambda{=}0.022\text{/s}$ and $0.030\text{/s}$), the same qualitative hierarchy persists: SRT deepens its E2E reduction to $-28\%$ ($1{,}757\text{ s}$) and $-38\%$ ($2{,}331\text{ s}$), unaged \textit{Smallest} worsens to $750.1\text{ s}$ ($121.7\text{ GB}$ DRAM) and $1{,}237.3\text{ s}$ p99 ($146.1\text{ GB}$), while slightly longer aging bounds ($15\text{ s}$ at $0.022\text{/s}$: $59.6\text{ s}$ p99, $23.7\text{ s}$ p50; $30\text{ s}$ at $0.030\text{/s}$: $117.7\text{ s}$ p99, $48.6\text{ s}$ p50) continue to prevent starvation.
 
 \begin{table}[t]
 \centering
 \scriptsize
-\setlength{\tabcolsep}{3.5pt}
-\caption{Admission Policies ($N{=}200$, \textit{SWE-bench}, 48\,GiB, $\lambda{=}0.030\text{/s}$).}
+\setlength{\tabcolsep}{2pt}
+\renewcommand{\arraystretch}{1.10}
+\caption{Admission Policies at $\lambda{=}0.020\text{/s}$ ($N{=}200$, \textit{SWE-bench}, 48\,GiB).}
 \label{tab:admission}
-\begin{tabularx}{\columnwidth}{@{}lXXX@{}}
+\begin{tabularx}{\columnwidth}{@{}lrrrrX@{}}
 \toprule
-\textbf{Policy} & \textbf{Prioritizes} & \textbf{Penalizes} & \textbf{Gain / Trade-off} \\
+\textbf{Policy} & \textbf{p50} & \textbf{p99} & \textbf{E2E} & \textbf{DRAM} & \textbf{Key Trade-off} \\
 \midrule
-Index order & Earliest conv.\ ID & Late arrivals & Low p50 ($3.0\text{ s}$); unfair to late sessions \\
-FIFO + LRU & Arrival order & Short turns & Fair p99 ($156.2\text{ s}$); high p50 ($81.4\text{ s}$) \\
-SRT (oracle) & Fewest rem.\ turns & Long sessions & $-38\%$ E2E, $2.7\text{ s}$ p50; $192\text{ s}$ p99 \\
-Small + Age\,30s & Small $\Delta$; wait $>30\text{ s}$ & Unaged large & Lowest p99 ($117.7\text{ s}$); non-oracle \\
-Smallest + LRU & Smallest $\Delta$ HBM & Large contexts & Low p50 ($3.1\text{ s}$); p99 starves ($1{,}237\text{ s}$) \\
+Index order & 2.7 & 124.1 & 1,858 & 40.3G & Starves late arrivals ($1{,}776\text{ s}$ 1stW) \\
+FIFO + LRU & 25.4 & 68.7 & 1,963 & 43.4G & Fair p99; high median wait \\
+SRT (oracle) & 2.1 & 175.9 & 1,536 & 35.9G & $-22\%$ E2E, lowest DRAM/maxQ \\
+Small + Age\,10s & 17.9 & 40.9 & 2,008 & 40.9G & Lowest p99 ($-41\%$ FIFO), non-oracle \\
+Smallest + LRU & 1.9 & 455.8 & 2,553 & 109.4G & Starves large ctx ($2.5\times$ DRAM) \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-As summarized in Table~\ref{tab:admission}, admission scheduling governs the core trade-off between interactivity, completion latency, and tail fairness. Across throughput and median responsiveness, oracle SRT delivers $-38\%$ mean E2E and $2.7\text{ s}$ p50 while keeping tail bounded; when turn counts are unknown, bounding size-based scheduling with $30\text{ s}$ aging prevents starvation and achieves the lowest p99 TTFT.
-
-
-% \section{Scope, Future Work, and Conclusion}
-% Our results hold for a single H100 with ample CPU DRAM and an uncontended $46\text{ GiB/s}$ PCIe Gen5 link; constrained host DRAM (forcing CPU-tier drops) or multi-GPU shared PCIe remain untested regimes where replacement policy could regain leverage. Overall, we conclude that for modern GPU nodes, \textbf{KV eviction policy is saturated once a CPU tier exists}—making \textbf{bounded-starvation admission scheduling} (e.g., shortest-remaining-work with aging) the primary lever for agentic LLM serving.
-
-
 \section{Limitations and Future Work}
-
-Our evaluation focuses on a single NVIDIA H100 GPU with ample CPU DRAM capacity and an uncontended PCIe Gen5 link. Because eviction policy can still double steady-state PCIe offload volume, systems with shared multi-GPU PCIe bandwidth, slower interconnects, or limited CPU DRAM could convert that traffic gap into real contention---re-elevating eviction policy design. Exploring these regimes is an important direction for future work, alongside practical estimators for remaining work that close the gap between aging-bounded schedulers and SRT.
+Our setup models a single H100 GPU running uniformly heavy \textit{SWE-bench} sessions ($34\text{K}$ median context, $233$ generated tokens/turn mean). While unsaturated offloading sustains sub-second p99 TTFT ($0.30$--$0.42\text{ s}$ at $\lambda{\le}0.012\text{/s}$), fitting only $\sim 12$ active sessions at $\sim 21\text{ s}$/turn caps the single-GPU drain rate at $\sim 0.58\text{ turns/s}$ once queues build---explaining why even moderate FIFO queues incur multi-second tail TTFT compared to multi-GPU deployments or short-turn chat workloads. Beyond uncontended single-node headroom, evaluating shared multi-GPU PCIe contention, constrained host DRAM (where eviction's $2\times$ offload gap could cause contention), and online remaining-turn estimators remains key future work.
 
 \section{Conclusion}
-
-In this work, we conducted an exploratory study of KV-cache management and admission scheduling for multi-turn LLM agents. Our evaluation reveals three main findings: (1) CPU offloading is critical for performance, as recomputing evicted KV blocks incurs significant overhead; (2) once CPU offloading is enabled, eviction policy alters PCIe offload volume (up to $2\times$ in steady state) but has negligible impact on TTFT or E2E latency under uncontended PCIe Gen5 ($<8\%$ utilization); and (3) admission scheduling governs median latency, tail latency, and fairness. Under ample host DRAM and uncontended PCIe Gen5 headroom, designers should prioritize efficient CPU offloading and starvation-aware admission scheduling over complex KV eviction policies.
+We presented an empirical characterization of KV-cache management and admission scheduling for multi-turn LLM agents using a calibrated H100 Vidur simulator. Our findings show that (1) CPU DRAM offloading prevents catastrophic $44\times$ tail TTFT and $7.9\times$ E2E recomputation degradation; (2) eviction choice alters offload volume by $2\times$ without affecting latency on uncontended Gen5 ($<8\%$ utilization, $\le 0.32\%$ stall); and (3) admission scheduling drives the interactivity--throughput--fairness frontier, where SRT achieves $-22\%$ E2E and $10\text{ s}$ aging cures size-based starvation ($40.9\text{ s}$ p99). Under ample DRAM and PCIe headroom, designers should prioritize CPU offloading and starvation-aware admission over complex KV eviction policies.
 
 
 \begin{thebibliography}{00}
@@ -646,13 +541,7 @@ In this work, we conducted an exploratory study of KV-cache management and admis
 \bibitem{continuum2025} H. Li et al., ``Continuum: Efficient and robust multi-turn agentic LLM serving via TTL cache pinning,'' 2025.
 \bibitem{lamps2024} Y. Shahout et al., ``Don't stop me now: Embedding-based and tool-aware scheduling for agentic LLMs (LAMPS),'' 2024.
 \bibitem{agrawal2024vidur} A. Agrawal et al., ``Vidur: A large-scale simulation framework for LLM inference,'' in \textit{Proc. MLSys}, 2024.
-\bibitem{agrawal2024sarathi} A. Agrawal et al., ``Taming throughput-latency tradeoff in LLM inference with Sarathi-Serve,'' in \textit{Proc. OSDI}, 2024.
-
-\bibitem{bian2025tokencake}
-Z. Bian, et al.,
-``TokenCake: A KV-cache-centric serving framework
-for LLM-based multi-agent applications,''
-\textit{arXiv preprint arXiv:2510.18586}, 2025.
+\bibitem{bian2025tokencake} Z. Bian et al., ``TokenCake: A KV-cache-centric serving framework for LLM-based multi-agent applications,'' \textit{arXiv:2510.18586}, 2025.
 
 
 \end{thebibliography}
